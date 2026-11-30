@@ -170,8 +170,9 @@ SETTINGS = [
         "key": "disbursement_ana_user_id",
         "label": "Disbursement — Ana's Slack ID",
         "help": "Single Slack user ID tagged as 'Ana' in the disbursement "
-                "overview (Send reductions, Send drafting instructions, "
-                "etc.). Falls back to the literal text '@ana' if empty.",
+                "overview and on mediation invoice / payment follow-ups. "
+                "If empty, mediation uses the legacy Zapier ID; disbursement "
+                "falls back to the literal text '@ana'.",
     },
     {
         "key": "disbursement_jon_user_id",

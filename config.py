@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Tuple
 
@@ -61,25 +62,115 @@ TRIGGERS: Dict[str, TriggerConfig] = {
 class MediationConfig:
     phrase: str
     checklist: List[str]
-    # (delay_seconds, message_text) — {mentions} is replaced with the tagged users
+    # {paralegal} owns the work; {attorney} is looped in; {ana} gets the invoice.
+    initial: str
+    # (delay_seconds, message_text) — same placeholders as initial
     followups: List[Tuple[float, str]] = field(default_factory=list)
 
 
+# Legacy Zapier "Mediation Tasks" sequence. DocketFlow calendar posts that
+# add a mediation event kick this off; the phrase below still works manually.
 MEDIATION = MediationConfig(
     phrase="mediation checklist",
     checklist=[
         ":white_check_mark: Confirm mediation is calendared",
-        ":white_check_mark: Schedule client prep session",
+        ":white_check_mark: Calendar client mediation prep",
         ":white_check_mark: Reserve conference room",
-        ":white_check_mark: Send invoice to client",
-        ":white_check_mark: Confirm mediator payment",
+        ":white_check_mark: Send mediation invoice to {ana}",
+        ":white_check_mark: Confirm mediator payment processed",
     ],
+    initial=(
+        ":scales: *Mediation Checklist* — {paralegal} please coordinate the following:\n\n"
+        "{checklist}\n\n"
+        "{attorney} for visibility"
+    ),
     followups=[
-        (1 * 24 * 3600,  ":bell: {mentions} — quick check-in: have the prep steps above been completed?"),
-        (3 * 24 * 3600,  ":receipt: {mentions} — what's the status of the invoice to the client?"),
-        (14 * 24 * 3600, ":moneybag: {mentions} — has mediator payment been confirmed?"),
+        (1 * 24 * 3600,
+         ":bell: {paralegal} — please confirm tasks 1–3 are complete "
+         "(mediation calendared, client prep calendared, conference room reserved)."),
+        (3 * 24 * 3600,
+         ":receipt: {paralegal} — please confirm the mediation invoice was sent to {ana}."),
+        (14 * 24 * 3600,
+         ":moneybag: {paralegal} {ana} — please confirm mediator payment has been processed."),
     ],
 )
+
+# DocketFlow posts look like:
+#   *DocketFlow* — someone@ramosjames.com created events
+#   Client Name (1234)
+#   Added "Mediation - XX" (2026-12-01)
+_DOCKETFLOW_ADDED_RE = re.compile(
+    r'Added\s+"([^"]+)"',
+    re.IGNORECASE,
+)
+
+
+def is_docketflow_mediation_event(text: str) -> bool:
+    """True when DocketFlow just calendared a mediation on this case."""
+    raw = text or ""
+    lowered = raw.lower()
+    if "docketflow" not in lowered:
+        return False
+    if "created events" not in lowered and "added" not in lowered:
+        return False
+    for match in _DOCKETFLOW_ADDED_RE.finditer(raw):
+        if "mediat" in match.group(1).lower():
+            return True
+    return False
+
+
+# Zapier hardcoded this Slack user for the mediation invoice / payment nudge.
+MEDIATION_ANA_DEFAULT = "U01QA7ADJP3"
+
+_TOPIC_ATTORNEY_RE = re.compile(
+    r"attorney[^A-Za-z<]*<@([A-Z0-9]+)(?:\|[^>]*)?>", re.IGNORECASE)
+_TOPIC_PARALEGAL_RE = re.compile(
+    r"paralegal[^A-Za-z<]*<@([A-Z0-9]+)(?:\|[^>]*)?>", re.IGNORECASE)
+
+
+def mediation_roles_from_topic(topic: str, raw_text: str = "",
+                               bot_id: str | None = None,
+                               ana_id: str | None = None) -> dict:
+    """Paralegal owns the checklist; attorney is looped in (Zapier user2 / user1).
+
+    Prefers Attorney / Paralegal labels on the channel topic. Falls back to
+    ordered topic mentions, then @mentions on the triggering message.
+    """
+    def first_match(pattern, text: str):
+        for match in pattern.finditer(text or ""):
+            uid = match.group(1)
+            if uid != bot_id:
+                return uid
+        return None
+
+    attorney = first_match(_TOPIC_ATTORNEY_RE, topic) if topic else None
+    paralegal = first_match(_TOPIC_PARALEGAL_RE, topic) if topic else None
+    if topic and (not attorney or not paralegal):
+        ordered = [
+            uid for uid in re.findall(r"<@([A-Z0-9]+)(?:\|[^>]*)?>", topic)
+            if uid != bot_id
+        ]
+        if not attorney and ordered:
+            attorney = ordered[0]
+        if not paralegal and len(ordered) >= 2:
+            paralegal = ordered[1]
+        elif not paralegal and ordered:
+            paralegal = ordered[0]
+
+    mentioned = [
+        uid for uid in re.findall(r"<@([A-Z0-9]+)(?:\|[^>]*)?>", raw_text or "")
+        if uid != bot_id
+    ]
+    if not paralegal and mentioned:
+        paralegal = mentioned[0]
+    if not attorney and len(mentioned) >= 2:
+        attorney = mentioned[1]
+
+    return {
+        "attorney": attorney,
+        "paralegal": paralegal,
+        "ana": ana_id or MEDIATION_ANA_DEFAULT,
+    }
 
 _H = 3600       # seconds in an hour
 _D = 86400      # seconds in a day

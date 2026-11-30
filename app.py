@@ -28,9 +28,11 @@ from config import (
     DISB_STEP_TRIGGERS,
     DOC_VERIFICATION,
     FollowUpConfig,
-    MEDIATION, NEW_CASE, NEW_CASE_ON_FIRST_MESSAGE, REVIEW_REQUEST,
+    MEDIATION, MEDIATION_ANA_DEFAULT, NEW_CASE, NEW_CASE_ON_FIRST_MESSAGE,
+    REVIEW_REQUEST,
     SimplePostConfig,
     TRIGGERS, TriggerConfig,
+    is_docketflow_mediation_event, mediation_roles_from_topic,
 )
 
 load_dotenv()
@@ -337,7 +339,8 @@ def _post_help(client, channel: str, parent_ts: str) -> None:
             f"<{FAQ_URL}|{FAQ_URL}>\n\n"
             f"*Common commands:*\n"
             f"• `@RJL-zap answer filed` — calendar checklist for an answer\n"
-            f"• `@RJL-zap mediation checklist @people` — mediation prep + follow-ups\n"
+            f"• `@RJL-zap mediation checklist` — mediation prep + Day 1/3/14 follow-ups "
+            f"(also auto-fires when DocketFlow calendars a mediation)\n"
             f"• `@RJL-zap attorney intro @attorney` — 72-hour client contact reminder\n"
             f"• `@RJL-zap case setup @person` — intake document checklist\n"
             f"• `@RJL-zap new case` — notify the case assignee\n"
@@ -374,7 +377,8 @@ def handle_app_mention(event, client):
             return
 
         if MEDIATION.phrase in lowered:
-            _start_mediation(client, event["channel"], event["ts"], text)
+            _start_mediation(
+                client, event["channel"], event["ts"], text, source="mention")
             return
         # "@RJL-zap request a call back" → open a Call Back Required task for
         # the attorney + paralegal from this channel's topic. Checked before
@@ -462,23 +466,61 @@ def handle_app_mention(event, client):
                 )
 
 
-def _start_mediation(client, channel: str, parent_ts: str, raw_text: str) -> None:
+def _mediation_ana_id() -> str:
+    """Ana (or whoever receives the mediation invoice). Admin setting first."""
+    configured = storage.get_config("disbursement_ana_user_id", default="").strip()
+    return configured or MEDIATION_ANA_DEFAULT
+
+
+def _mediation_roles(client, channel: str, raw_text: str = "") -> dict:
+    try:
+        bot_id = client.auth_test()["user_id"]
+    except Exception:
+        bot_id = None
+
+    topic = ""
+    try:
+        info = client.conversations_info(channel=channel)
+        topic = (info.get("channel") or {}).get("topic", {}).get("value") or ""
+    except Exception:
+        log.debug("mediation: could not fetch channel topic", exc_info=True)
+
+    return mediation_roles_from_topic(
+        topic, raw_text, bot_id=bot_id, ana_id=_mediation_ana_id())
+
+
+def _mediation_mention(uid: str | None, fallback: str) -> str:
+    return f"<@{uid}>" if uid else fallback
+
+
+def _render_mediation(template: str, roles: dict, checklist: str = "") -> str:
+    return template.format(
+        paralegal=_mediation_mention(roles.get("paralegal"), "@paralegal"),
+        attorney=_mediation_mention(roles.get("attorney"), "@attorney"),
+        ana=_mediation_mention(roles.get("ana"), "@ana"),
+        checklist=checklist,
+    )
+
+
+def _start_mediation(client, channel: str, parent_ts: str, raw_text: str,
+                     *, source: str = "phrase") -> None:
+    """Post the mediation checklist and schedule Day 1 / 3 / 14 follow-ups.
+
+    Roles come from the channel topic (paralegal = owner, attorney = visibility),
+    matching the legacy Zapier Mediation Tasks zap.
+    """
     if storage.workflow_by_thread(channel, parent_ts):
         return
 
-    bot_id = client.auth_test()["user_id"]
-    mentioned = re.findall(r"<@([A-Z0-9]+)>", raw_text)
-    participants = [uid for uid in mentioned if uid != bot_id]
-    mention_str = " ".join(f"<@{uid}>" for uid in participants) if participants else "team"
-
-    checklist = "\n".join(MEDIATION.checklist)
+    roles = _mediation_roles(client, channel, raw_text)
+    checklist = "\n".join(
+        _render_mediation(item, roles) for item in MEDIATION.checklist
+    )
+    initial = _render_mediation(MEDIATION.initial, roles, checklist=checklist)
     client.chat_postMessage(
         channel=channel,
         thread_ts=parent_ts,
-        text=(
-            f":scales: *Mediation Checklist* — {mention_str} please coordinate the following:\n\n"
-            f"{checklist}"
-        ),
+        text=initial,
     )
 
     now = time.time()
@@ -487,15 +529,31 @@ def _start_mediation(client, channel: str, parent_ts: str, raw_text: str) -> Non
             channel_id=channel,
             thread_ts=parent_ts,
             send_after=now + delay,
-            text=template.format(mentions=mention_str),
+            text=_render_mediation(template, roles),
         )
 
+    participants = [
+        uid for uid in (roles.get("paralegal"), roles.get("attorney"), roles.get("ana"))
+        if uid
+    ]
+    # Preserve unique order.
+    seen = set()
+    ordered = []
+    for uid in participants:
+        if uid not in seen:
+            seen.add(uid)
+            ordered.append(uid)
+
     storage.create_workflow(channel, parent_ts, "mediation_checklist", [],
-                            participants=participants,
+                            participants=ordered,
                             channel_name=_channel_name_cached(client, channel))
-    _cache_people_async(client, participants)
-    log.info("started mediation workflow channel=%s parent_ts=%s participants=%s",
-             channel, parent_ts, participants)
+    _cache_people_async(client, ordered)
+    log.info(
+        "started mediation workflow channel=%s parent_ts=%s source=%s "
+        "paralegal=%s attorney=%s ana=%s",
+        channel, parent_ts, source,
+        roles.get("paralegal"), roles.get("attorney"), roles.get("ana"),
+    )
 
 
 def _start_disbursement(client, channel: str, user_id: str) -> None:
@@ -2304,14 +2362,31 @@ def handle_message(event, client):
         _maybe_fire_intros_from_topic(client, channel_id, combined)
         return
 
-    # Skip bot messages and message subtypes (channel_join, file_share, etc.).
+    text = event.get("text") or ""
+
+    # DocketFlow posts as an app user (bot_id set). When it calendars a
+    # mediation, start the Zapier Mediation Tasks sequence on that message.
+    if event.get("bot_id") or event.get("app_id"):
+        if is_docketflow_mediation_event(text):
+            log.info(
+                "docketflow mediation calendared channel=%s ts=%s text=%r",
+                channel_id, event.get("ts"), text[:200],
+            )
+            try:
+                _start_mediation(
+                    client, channel_id, event["ts"], text, source="docketflow")
+            except Exception:
+                log.exception(
+                    "docketflow mediation checklist failed channel=%s", channel_id)
+        return
+
+    # Skip other message subtypes (channel_join, file_share, etc.).
     # NOTE: we deliberately do NOT skip thread replies here — phrase triggers
     # (start disbursement / law firm can be paid / RJL has been paid /
     # mediation checklist) should fire even when posted inside a thread.
-    if event.get("bot_id") or subtype:
+    if subtype:
         return
 
-    text = event.get("text") or ""
     lowered = text.lower()
 
     # Thread reply that completes the workflow for this thread. Accepts short
@@ -2360,7 +2435,8 @@ def handle_message(event, client):
     # Skip if the bot is @-mentioned in this message — app_mention is
     # already handling it.
     if MEDIATION.phrase in lowered and not _bot_is_mentioned(client, text):
-        _start_mediation(client, channel_id, event["ts"], text)
+        _start_mediation(
+            client, channel_id, event["ts"], text, source="phrase")
         return
 
     # Auto-fire 30-Day Disbursement when an authorized user posts "start disbursement"
